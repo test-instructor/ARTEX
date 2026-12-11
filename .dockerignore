@@ -14,3 +14,8 @@ bench/.env
 bench/scheduler.py
 bench/entrypoint_v2.sh
 bench/seed_v2.sh
+# 本地密钥/配置（含数据库密码、API Key、JWT 签名密钥）：Dockerfile.build 会 COPY 整个仓库，
+# 不排除的话会被带进构建层和构建缓存。
+.env
+config.json
+jwt.key

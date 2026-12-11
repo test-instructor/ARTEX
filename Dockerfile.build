@@ -1,0 +1,84 @@
+# syntax=docker/dockerfile:1
+#
+# ARTEX 源码构建镜像：前端静态导出 → Go 编译（内嵌前端）→ 运行层。
+# 配合 docker-compose.build.yml，一条命令从源码构建并运行：
+#   docker compose -f docker-compose.build.yml up -d --build
+#
+# CI 发布仍用 Dockerfile（镜像内不编译，二进制由 CI 交叉编译后放进 dist/<arch>/）；
+# 本文件给本地/私有部署用，在镜像里完成全部编译。运行层与 Dockerfile 保持一致
+# （RUN 指令逐字相同，两个文件共享这一段的构建缓存），往镜像里加工具时两处一起改。
+#
+# 构建参数：
+#   ARTEX_BUILD_VERSION=v0.3.15                 写进二进制的版本号（缺省 dev；dev 构建页面不给一键更新）
+#   NPM_REGISTRY=https://registry.npmjs.org     npm 源
+#   GOPROXY=https://proxy.golang.org,direct     Go 模块代理
+#   GOSUMDB=sum.golang.org                      Go 校验库
+
+# ── ① 前端静态导出（产出 /src/web/out）──
+# Node 用 22，与 CI 的 frontend job 一致（Next 16 要求 Node >= 20.9）。
+FROM node:22-bookworm-slim AS frontend
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV NEXT_TELEMETRY_DISABLED=1
+WORKDIR /src/web
+# 先只拷清单再装依赖：改源码不会让 npm ci 这一层失效。
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --registry="${NPM_REGISTRY}" --no-audit --no-fund
+COPY web/ ./
+RUN npm run build:static
+
+# ── ② Go 编译（-tags embedui 才内嵌前端）──
+# 镜像里的 Go 若比 go.mod 要求的旧，GOTOOLCHAIN=auto 会自动经 GOPROXY 下载匹配的工具链。
+FROM golang:1.26-bookworm AS backend
+ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOSUMDB=sum.golang.org
+ARG ARTEX_BUILD_VERSION=dev
+ENV CGO_ENABLED=0
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+COPY . .
+# .dockerignore 排除了宿主机上的 web/out 和 server/webui/dist，内嵌的一定是 ① 刚产出的这份。
+COPY --from=frontend /src/web/out ./server/webui/dist
+# 模块缓存与编译缓存挂在 cache mount 上：改一行代码重建时只重编译受影响的包。
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go build -tags embedui -trimpath \
+      -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}" \
+      -o /out/artex ./cmd/artex
+
+# ── ③ 运行层（与 Dockerfile 保持一致）──
+# 运行镜像（不在这一层编译）：只装常用工具，放入 ② 编好的二进制。
+FROM python:3.12-slim-bookworm
+# 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
+# Node 从 NodeSource 装 20.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates ripgrep curl wget vim git jq unzip \
+      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+# 预装 Playwright MCP 与 CLI（全局），运行时不再 npx 联网下载。
+# @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
+# @playwright/cli：提供 playwright-cli，装完顺带 --help 验证可执行。
+# 再装 playwright（提供浏览器管理），装完用 --with-deps 预置 chromium 及其系统依赖，
+# 这样容器内 MCP/CLI 首次启动即可用，不再联网下载浏览器。
+RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
+    && playwright-cli --help \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+# ② 编好的当前平台二进制（在哪个平台构建就是哪个平台，不需要预编译的 dist/<arch>/artex）。
+COPY --from=backend /out/artex /app/artex
+# 守护启动脚本：进程退出后按退出码决定是否重新拉起，页面一键更新靠它完成换装。
+# 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
+# 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
+COPY start.sh /app/start.sh
+RUN chmod +x /app/artex /app/start.sh
+COPY skills/ /app/skills/
+# data/（SQLite + jwt.key）持久化点
+VOLUME ["/app/data"]
+EXPOSE 8787 8788
+ENTRYPOINT ["/app/start.sh"]
+CMD ["-addr", ":8787", "-proxy", ":8788"]
